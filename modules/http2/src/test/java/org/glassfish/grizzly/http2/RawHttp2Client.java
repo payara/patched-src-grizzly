@@ -1,6 +1,5 @@
 /*
  * Copyright (c) 2026 Contributors to the Eclipse Foundation. All rights reserved.
- * Copyright (c) 2026 Payara Foundation and/or its affiliates.
  *
  * This program and the accompanying materials are made available under the
  * terms of the Eclipse Public License v. 2.0, which is available at
@@ -142,6 +141,13 @@ final class RawHttp2Client implements Closeable {
 
     synchronized void sendWindowUpdate(final int streamId, final int delta) throws IOException {
         writeFrame(TYPE_WINDOW_UPDATE, 0, streamId, int32(delta));
+    }
+
+    /**
+     * Sends GOAWAY(NO_ERROR), as a client does which is about to close the connection.
+     */
+    synchronized void sendGoAway() throws IOException {
+        writeFrame(TYPE_GOAWAY, 0, 0, new byte[8]);
     }
 
     synchronized void flush() throws IOException {

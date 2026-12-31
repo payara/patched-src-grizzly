@@ -53,6 +53,16 @@ public final class ProcessingState {
     private volatile boolean cancelled;
 
     /**
+     * The request had to wait before it was passed to the processing chain.
+     */
+    private volatile boolean deferred;
+
+    /**
+     * Notified when the service code starts and stops working on the request, may be <tt>null</tt>.
+     */
+    private volatile ServiceListener serviceListener;
+
+    /**
      * <p>
      * This flag indicates whether error occurred during the HTTP processing.
      * </p>
@@ -156,6 +166,41 @@ public final class ProcessingState {
     }
 
     /**
+     * @return <tt>true</tt> if the request has been accepted, but had to wait for other requests to finish before it was
+     * passed to the processing chain. It is served even if the server has started shutting down gracefully meanwhile.
+     */
+    public boolean isDeferred() {
+        return deferred;
+    }
+
+    /**
+     * Sets whether the request had to wait before it was passed to the processing chain, see {@link #isDeferred()}.
+     *
+     * @param deferred <tt>true</tt>, if the request had to wait, or <tt>false</tt> otherwise.
+     */
+    public void setDeferred(final boolean deferred) {
+        this.deferred = deferred;
+    }
+
+    /**
+     * @return the {@link ServiceListener} to notify when the service code starts and stops working on the request, or
+     * <tt>null</tt> if there is none. Obtain it before calling the service code: the request may have been completed and
+     * recycled by the time the service code returns.
+     */
+    public ServiceListener getServiceListener() {
+        return serviceListener;
+    }
+
+    /**
+     * Sets the {@link ServiceListener} to notify when the service code starts and stops working on the request.
+     *
+     * @param serviceListener the listener, or <tt>null</tt>
+     */
+    public void setServiceListener(final ServiceListener serviceListener) {
+        this.serviceListener = serviceListener;
+    }
+
+    /**
      * <p>
      * Resets values to their initial states.
      * </p>
@@ -164,7 +209,26 @@ public final class ProcessingState {
         keepAlive = false;
         error = false;
         cancelled = false;
+        deferred = false;
+        serviceListener = null;
         httpContext = null;
+    }
+
+    /**
+     * Learns when the service code (e.g. an HTTP handler) is working on a request. A suspended request may be completed
+     * while the service code is still running, and may stay suspended long after it has returned.
+     */
+    public interface ServiceListener {
+
+        /**
+         * The service code is about to be called.
+         */
+        void onServiceStart();
+
+        /**
+         * The service code has returned, normally or not. Called on the thread which has called it.
+         */
+        void onServiceEnd();
     }
 
 }

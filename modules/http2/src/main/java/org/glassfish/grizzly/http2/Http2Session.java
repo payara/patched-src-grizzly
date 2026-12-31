@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2012, 2020 Oracle and/or its affiliates and others.
  * All rights reserved.
  * Copyright (c) 2026 Payara Foundation and/or its affiliates.
@@ -30,6 +31,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -57,6 +59,7 @@ import org.glassfish.grizzly.http.HttpPacket;
 import org.glassfish.grizzly.http.HttpRequestPacket;
 import org.glassfish.grizzly.http.HttpResponsePacket;
 import org.glassfish.grizzly.http.Method;
+import org.glassfish.grizzly.http.ProcessingState;
 import org.glassfish.grizzly.http.Protocol;
 import org.glassfish.grizzly.http.util.MimeHeaders;
 import org.glassfish.grizzly.http2.frames.ContinuationFrame;
@@ -151,13 +154,16 @@ public class Http2Session {
 
     private final Http2Configuration http2Configuration;
 
-    // the stream resets this connection may still cause before it is told to calm down, see chargeReset(String);
-    // only used by the connection's read thread
-    private final Http2ResetBudget resetBudget;
-    private boolean resetBudgetExceededReported;
-    // the RST_STREAM frames this connection may still get, in answer to frames for streams which are already closed,
-    // before such frames are ignored, see resetLocally(...); only used by the connection's read thread
-    private final Http2ResetBudget closedStreamResetBudget;
+    // Per-connection limits, see
+    // Http2Configuration#setMaxResetBurst(int) and Http2Configuration#setMaxControlFrameBurst(int)
+    private final TokenBucket peerResetBudget;
+    private final TokenBucket controlFrameBudget;
+    // RST_STREAM frames this endpoint may still send in answer to frames on closed streams, see onFrameOnClosedStream()
+    private final TokenBucket closedStreamResetBudget;
+    // streams this endpoint has pushed whose decline by the peer has not been seen yet, see onPushDeclined(int, Http2Stream)
+    private final AtomicInteger undeclinedPushes = new AtomicInteger();
+    // a limit has been exceeded and logged, see limitExceeded(String)
+    private final AtomicBoolean limitExceededLogged = new AtomicBoolean();
     // the streams have been closed along with the connection, see ConnectionCloseListener; guarded by sessionLock
     private boolean streamsClosedWithConnection;
 
@@ -204,8 +210,6 @@ public class Http2Session {
         this.handlerFilter = handlerFilter;
 
         this.http2Configuration = handlerFilter.getConfiguration();
-        this.resetBudget = new Http2ResetBudget(http2Configuration.getMaxResetsPerWindow(), http2Configuration.getResetWindowMillis());
-        this.closedStreamResetBudget = new Http2ResetBudget(http2Configuration.getMaxResetsPerWindow(), http2Configuration.getResetWindowMillis());
 
         if (this.http2Configuration.getMaxConcurrentStreams() != -1) {
             this.setLocalMaxConcurrentStreams(this.http2Configuration.getMaxConcurrentStreams());
@@ -225,6 +229,13 @@ public class Http2Session {
                 : getSpecDefaultFramePayloadSize();
 
         this.maxHeaderListSize = handlerFilter.getConfiguration().getMaxHeaderListSize();
+
+        // The reset budget applies to server connections only.
+        this.peerResetBudget = isServer ? new TokenBucket(http2Configuration.getMaxResetBurst(), http2Configuration.getMaxResetsPerSecond())
+                : new TokenBucket(0, 0);
+        this.closedStreamResetBudget = isServer ? new TokenBucket(http2Configuration.getMaxResetBurst(), http2Configuration.getMaxResetsPerSecond())
+                : new TokenBucket(0, 0);
+        this.controlFrameBudget = new TokenBucket(http2Configuration.getMaxControlFrameBurst(), http2Configuration.getMaxControlFramesPerSecond());
 
         if (isServer) {
             this.lastLocalStreamId = 0;
@@ -546,6 +557,98 @@ public class Http2Session {
 
     public boolean isServer() {
         return isServer;
+    }
+
+    /**
+     * Charges a stream reset caused by the peer, either by a {@code RST_STREAM} frame of its own or by a stream error
+     * this endpoint answers with {@code RST_STREAM}, against the peer's reset budget.
+     *
+     * @throws Http2SessionException with {@link ErrorCode#ENHANCE_YOUR_CALM} if the budget is used up.
+     */
+    void onPeerCausedReset() throws Http2SessionException {
+        if (!peerResetBudget.tryAcquire()) {
+            throw limitExceeded("Too many stream resets.");
+        }
+    }
+
+    /**
+     * Called when the peer resets a stream this endpoint may have pushed, see
+     * {@link Http2Configuration#setMaxResetBurst(int)}.
+     *
+     * @param streamId the ID of the reset stream
+     * @param stream the reset stream, or {@code null} if it is not known (any more): a pushed stream that is closed may
+     * have been removed already, before the peer's RST_STREAM arrived
+     * @return {@code true} if the reset declines a push and is not to be charged to the reset budget. Each push is
+     * declined for free once at most, so the free resets are bounded by the pushes.
+     */
+    boolean onPushDeclined(final int streamId, final Http2Stream stream) {
+        if (!isServer || !isLocallyInitiatedStream(streamId)) {
+            return false;
+        }
+        if (stream != null && !stream.onPushDeclined()) {
+            // this push has been declined already
+            return false;
+        }
+        int undeclined;
+        do {
+            undeclined = undeclinedPushes.get();
+            if (undeclined <= 0) {
+                return false;
+            }
+        } while (!undeclinedPushes.compareAndSet(undeclined, undeclined - 1));
+        return true;
+    }
+
+    /**
+     * @return {@code true} if the stream with the given ID is idle (RFC 9113, section 5.1): neither this endpoint nor
+     * the peer has opened it yet. A stream initiated by this endpoint, e.g. a pushed one, is idle if this endpoint has
+     * not got that far yet; one initiated by the peer, if the peer has not.
+     */
+    boolean isIdleStream(final int streamId) {
+        synchronized (sessionLock) {
+            return streamId > (isLocallyInitiatedStream(streamId) ? lastLocalStreamId : lastPeerStreamId);
+        }
+    }
+
+    /**
+     * Charges a {@code RST_STREAM} this endpoint is about to send in answer to a frame on a stream that is closed
+     * already. Such frames do not count toward the reset budget, as a well-behaved peer may send them, e.g. DATA in flight
+     * when the stream was refused, but answering each one of them would let the peer make this endpoint write without
+     * limit. So they have a budget of their own, of the same size as the reset budget (see
+     * {@link Http2Configuration#setMaxResetBurst(int)}); past it, such frames are ignored without an answer, and the
+     * connection stays open.
+     *
+     * @return {@code false} if the budget is used up and the frame is to be ignored without an answer.
+     */
+    boolean onFrameOnClosedStream() {
+        return closedStreamResetBudget.tryAcquire();
+    }
+
+    /**
+     * Charges a control frame, one that carries no request or response data but makes this endpoint respond or do work,
+     * against the peer's control frame budget.
+     *
+     * @throws Http2SessionException with {@link ErrorCode#ENHANCE_YOUR_CALM} if the budget is used up.
+     */
+    void onControlFrame() throws Http2SessionException {
+        if (!controlFrameBudget.tryAcquire()) {
+            throw limitExceeded("Too many control frames.");
+        }
+    }
+
+    /**
+     * Creates the exception that ends this session with {@link ErrorCode#ENHANCE_YOUR_CALM} because the peer exceeded one
+     * of the per-connection limits of {@link Http2Configuration}. The first time per connection, the reason is logged at
+     * {@link Level#INFO}, so that a connection ended for flooding can be told apart from one closed for any other reason.
+     *
+     * @param reason the limit that was exceeded, also sent as the GOAWAY frame's debug data
+     */
+    Http2SessionException limitExceeded(final String reason) {
+        if (limitExceededLogged.compareAndSet(false, true) && LOGGER.isLoggable(Level.INFO)) {
+            LOGGER.log(Level.INFO, "Closing the HTTP/2 connection with {0} with ENHANCE_YOUR_CALM: {1}",
+                    new Object[] { connection.getPeerAddress(), reason });
+        }
+        return new Http2SessionException(ErrorCode.ENHANCE_YOUR_CALM, reason);
     }
 
     public boolean isLocallyInitiatedStream(final int streamId) {
@@ -961,10 +1064,9 @@ public class Http2Session {
             }
 
             if (activePeerStreamsCount >= getLocalMaxConcurrentStreams()) {
-                // The peer has opened more streams than it was allowed to: reset streams aren't counted here, the peer
-                // considers them closed (the requests still being processed for them are bounded by startProcessing).
-                // Nor are the streams this side has initiated (pushed ones): they count toward the peer's limit, so a
-                // peer within the advertised limit is never refused, and charged for it, because of them.
+                // Reset streams are not counted, the peer considers them closed (the requests still being processed for them
+                // are bounded by startProcessing). Nor are the streams this endpoint has initiated (pushed ones): they count
+                // toward the peer's limit, so a peer within the advertised limit is never refused because of them.
                 // RFC 9113, section 5.1.2: a stream over the advertised limit is a stream error, not a connection error.
                 // The caller still has to decode the stream's header block to keep the HPACK context in sync.
                 // The stream ID is used up, so frames still arriving for it are handled as for a closed stream.
@@ -1017,6 +1119,10 @@ public class Http2Session {
             lastLocalStreamId = streamId;
         }
 
+        if (isServer) {
+            // a server opens streams for pushes only
+            undeclinedPushes.incrementAndGet();
+        }
         return stream;
     }
 
@@ -1113,88 +1219,11 @@ public class Http2Session {
     }
 
     /**
-     * The one place where the server resets a stream: sends RST_STREAM, closes and deregisters the stream if there is
-     * one, and charges the reset to the connection's budget (see {@link #chargeReset(String)}). The peer considers the
-     * stream closed as soon as it gets the frame, so keeping it registered on this side would only leak its slot.
-     * <p>
-     * Only the resets the peer has caused to the server's cost are charged: closing a stream which was still open, and
-     * refusing a stream the peer wasn't allowed to open ({@link ErrorCode#REFUSED_STREAM}). A frame arriving for a
-     * stream which is already closed, e.g. DATA the peer had sent before it learned that the stream has been refused or
-     * answered early, costs nothing but the RST_STREAM, and must not get a well-behaved client disconnected. Answering
-     * each one of them would let the peer make the server write without limit though, so they get RST_STREAM out of a
-     * budget of their own, of the same size as the reset budget. Past it, such frames are ignored without an answer,
-     * which RFC 9113 (sections 5.1 and 5.4.2) allows for frames on closed streams, and the connection stays up.
-     * <p>
-     * Meant to be called from the connection's read thread only.
-     *
-     * @param streamId the stream to reset, may be one which doesn't exist (any more) on this side, e.g. a refused one
-     * @param errorCode the error code to send
-     * @param cause what made the server reset the stream, for the log
-     * @param streamClosedByError {@code true} if the error has already closed the stream, which was open until then
-     */
-    void resetLocally(final int streamId, final ErrorCode errorCode, final String cause, final boolean streamClosedByError) {
-        // Close the stream first, which also drops the frames still queued for it: none of them is to follow the RST_STREAM.
-        final Http2Stream stream = getStream(streamId);
-        final boolean closedOpenStream = stream != null && stream.resetLocally() || streamClosedByError;
-        final boolean charged = closedOpenStream || errorCode == ErrorCode.REFUSED_STREAM;
-
-        if (!charged && isServer && !closedStreamResetBudget.tryConsume(System.nanoTime())) {
-            if (LOGGER.isLoggable(Level.FINE)) {
-                LOGGER.log(Level.FINE, "Ignoring a frame for the closed stream {0} of {1} without RST_STREAM ({2}): too many of them",
-                        new Object[] { streamId, connection, cause });
-            }
-            return;
-        }
-
-        final RstStreamFrame frame = RstStreamFrame.builder().errorCode(errorCode).streamId(streamId).build();
-        NetLogger.log(NetLogger.Context.TX, this, frame);
-        outputSink.writeDownStream(frame);
-
-        if (charged) {
-            chargeReset("RST_STREAM sent on stream " + streamId + " with " + errorCode + ": " + cause);
-        }
-    }
-
-    /**
-     * Charges a stream reset to the connection's reset budget, see {@link Http2Configuration#setMaxResetsPerWindow(int)}.
-     * Bounding the requests in progress (see {@link #startProcessing(Http2Stream, HttpContent)}) bounds the work a
-     * connection causes at any moment, but not the work the server does to accept and drop streams, so the number of
-     * resets has to be bounded too. A connection which exceeds the budget is sent a GOAWAY with
-     * {@link ErrorCode#ENHANCE_YOUR_CALM} and closed. None of its requests, which haven't been passed to the handler
-     * yet, is going to be: the ones waiting for their turn are dropped, and all the others are marked cancelled.
-     * <p>
-     * Meant to be called from the connection's read thread only. It does nothing for client sessions.
-     *
-     * @param cause what the reset was, for the log
-     * @return {@code true} if the connection has exceeded its budget
-     */
-    boolean chargeReset(final String cause) {
-        if (!isServer || resetBudget.tryConsume(System.nanoTime())) {
-            return false;
-        }
-
-        if (!resetBudgetExceededReported) {
-            resetBudgetExceededReported = true;
-            NetLogger.logResetBudgetExceeded(this, cause);
-            if (LOGGER.isLoggable(Level.WARNING)) {
-                LOGGER.log(Level.WARNING, "Closing the HTTP/2 connection with {0}: too many stream resets (more than {1} per {2} ms), last one: {3}",
-                        new Object[] { connection.getPeerAddress(), http2Configuration.getMaxResetsPerWindow(), http2Configuration.getResetWindowMillis(),
-                                cause });
-            }
-        }
-        // Before the GOAWAY: the connection is closed only once the GOAWAY has been written, which takes as long as the
-        // peer wants it to, and requests finishing in the meantime would pass the waiting ones to the handler.
-        abandonRequests();
-        terminate(ErrorCode.ENHANCE_YOUR_CALM, "Excessive stream resets");
-        return true;
-    }
-
-    /**
      * Makes sure that no request of this connection, which hasn't been passed to the handler yet, is going to be: drops
      * the requests waiting for their turn, and marks the requests of all the streams cancelled. The requests being
      * processed already are left to finish.
      */
-    private void abandonRequests() {
+    void abandonRequests() {
         final List<Http2Stream> streams;
         synchronized (sessionLock) {
             for (final Http2Stream stream : deferredRequests) {
@@ -1239,6 +1268,7 @@ public class Http2Session {
                 return true;
             }
 
+            content.getHttpHeader().getProcessingState().setDeferred(true);
             stream.deferredContent = content;
             deferredRequests.add(stream);
             return false;
@@ -1250,12 +1280,19 @@ public class Http2Session {
      * request has been recycled), see {@link #startProcessing(Http2Stream, HttpContent)}. It may be called any number of
      * times and from any thread, the request stops counting once. Passes the requests, which have been waiting for it, to
      * the processing chain.
+     * <p>
+     * If the service code is still working on the request, the request goes on counting until it returns: a suspended
+     * request may be completed by another thread at any time, which doesn't stop the work.
      */
     void finishProcessing(final Http2Stream stream) {
         List<Http2Stream> toDispatch = null;
         List<HttpContent> contents = null;
         synchronized (sessionLock) {
             if (!stream.isInProgress) {
+                return;
+            }
+            if (stream.runningServices > 0) {
+                stream.isFinishPending = true;
                 return;
             }
             stream.isInProgress = false;
@@ -1280,6 +1317,22 @@ public class Http2Session {
                 handlerFilter.dispatchDeferred(this, toDispatch.get(i), contents.get(i));
             }
         }
+    }
+
+    /**
+     * Called when the stream has been closed, and when the server has stopped working on its request: the processing chain
+     * is done with it, or the service code has returned (it may have left the request suspended). Once both have happened,
+     * in either order, the request stops counting, even if its response is never completed nor the request recycled, e.g.
+     * because a filter has answered the request on its own, or because nobody resumes a request whose stream has been
+     * reset. A request still waiting for a thread keeps counting.
+     */
+    void finishProcessingIfAbandoned(final Http2Stream stream) {
+        synchronized (sessionLock) {
+            if (!stream.isWorkDone || !stream.isDeregistered && !stream.isCancelled()) {
+                return;
+            }
+        }
+        finishProcessing(stream);
     }
 
     /**
@@ -1317,7 +1370,8 @@ public class Http2Session {
                     checkCount = 0;
                     for (final Iterator<Map.Entry<Integer, Http2Stream>> streamIds = streamsMap.entrySet().iterator(); streamIds.hasNext(); ) {
                         final Map.Entry<Integer, Http2Stream> entry = streamIds.next();
-                        if (entry.getValue().isClosed()) {
+                        // a reset still has to reach a closed stream whose handler is waiting to send the end of the response
+                        if (entry.getValue().isClosed() && !entry.getValue().isInProgress) {
                             streamIds.remove();
                         }
                     }
@@ -1332,6 +1386,9 @@ public class Http2Session {
                 terminate(ErrorCode.NO_ERROR, "Session closed");
             }
         }
+
+        // last: it may pass a waiting request to the processing chain
+        finishProcessingIfAbandoned(stream);
     }
 
     private boolean isClosed() {
@@ -1371,12 +1428,9 @@ public class Http2Session {
      * the processing chain (server side).
      * <p>
      * The processing of a request normally finishes with the response being completed, or the request being recycled.
-     * A suspended request whose stream has been reset gets neither: it is cancelled (see
-     * {@link Http2Stream#resetRemotely()}), and its processing ends without a response, the request being left alone
-     * as it may still be referenced. The processing chain is done with it then though, so it stops counting toward the
-     * requests in progress once the chain is, provided that its stream has been cancelled. A request which is not
-     * cancelled keeps counting until it finishes as usual, so a filter, which stops the chain and goes on processing the
-     * request on another thread, doesn't release it early.
+     * Neither may ever happen if a filter answers the request on its own or fails, or if the stream of a suspended request
+     * is reset, see {@link #finishProcessingIfAbandoned(Http2Stream)}. Work done elsewhere, e.g. by the application's own
+     * threads for a suspended request, can't be seen here, and isn't counted once the stream is closed.
      */
     void sendRequestUpstream(final Http2Stream stream, final HttpContent content) {
         final FilterChainContext upstreamContext = http2StreamChain.obtainFilterChainContext(connection, stream);
@@ -1387,13 +1441,43 @@ public class Http2Session {
         upstreamContext.addCompletionListener(new FilterChainContext.CompletionListener() {
             @Override
             public void onComplete(final FilterChainContext context) {
-                if (stream.isCancelled()) {
-                    finishProcessing(stream);
-                }
+                onWorkDone(stream);
             }
         });
 
+        if (isServer) {
+            content.getHttpHeader().getProcessingState().setServiceListener(new ProcessingState.ServiceListener() {
+                @Override
+                public void onServiceStart() {
+                    synchronized (sessionLock) {
+                        stream.runningServices++;
+                    }
+                }
+
+                @Override
+                public void onServiceEnd() {
+                    final boolean isFinishPending;
+                    synchronized (sessionLock) {
+                        stream.runningServices--;
+                        isFinishPending = stream.isFinishPending;
+                    }
+                    if (isFinishPending) {
+                        finishProcessing(stream);
+                    } else {
+                        onWorkDone(stream);
+                    }
+                }
+            });
+        }
+
         sendMessageUpstream(stream, content, upstreamContext);
+    }
+
+    private void onWorkDone(final Http2Stream stream) {
+        synchronized (sessionLock) {
+            stream.isWorkDone = true;
+        }
+        finishProcessingIfAbandoned(stream);
     }
 
     private void sendMessageUpstream(final Http2Stream stream, final HttpPacket message, final FilterChainContext upstreamContext) {
@@ -1421,7 +1505,7 @@ public class Http2Session {
 
         final SettingsFrameBuilder builder = SettingsFrame.builder();
 
-        // A server always advertises its limit, even the default one: without the setting the peer may assume there is
+        // A server always advertises its limit, the default one included: without the setting, the peer may assume there is
         // no limit (RFC 9113, section 6.5.2), while streams over it are refused and charged to the reset budget.
         if (isServer || getLocalMaxConcurrentStreams() != getDefaultMaxConcurrentStreams()) {
             builder.setting(SETTINGS_MAX_CONCURRENT_STREAMS, getLocalMaxConcurrentStreams());
@@ -1532,8 +1616,9 @@ public class Http2Session {
                 if (!isClosed()) {
                     closeFlag = type;
                 }
-                // The streams have to be closed whether the session has been closed already or not: after a GOAWAY of
-                // this side, it has been, but its streams are still open until the connection is closed.
+                // The streams have to be closed whether the session was closed already or not: once this endpoint has sent
+                // GOAWAY, the session is closed, but the streams up to the GOAWAY's last stream ID are still open, and
+                // nothing else closes them once the connection is gone.
                 if (streamsClosedWithConnection) {
                     return;
                 }
@@ -1544,9 +1629,14 @@ public class Http2Session {
                 streamsMap.clear();
             }
 
-            for (Http2Stream stream : streams) {
+            for (final Http2Stream stream : streams) {
                 stream.closedRemotely();
             }
+
+            // Fail the frames still waiting for the connection window or the connection: they can't be sent any more, and nobody
+            // else does so if it is the peer who has closed the connection. A handler would go on waiting for them, and a
+            // graceful shutdown would wait for the request. Not under the session lock, as completion handlers are called.
+            outputSink.close();
         }
     }
 }

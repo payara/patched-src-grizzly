@@ -131,6 +131,12 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
     // the content to pass to the processing chain, while the request waits for its turn, see
     // Http2Session.startProcessing; guarded by the session lock
     HttpContent deferredContent;
+    // the service code working on the request, whether the request is to stop counting once it returns, and whether the
+    // server has stopped working on the request, see Http2Session.finishProcessing and finishProcessingIfAbandoned; all
+    // guarded by the session lock
+    int runningServices;
+    boolean isFinishPending;
+    boolean isWorkDone;
 
     // The request object is pooled: once it has been recycled, it may already belong to another stream, even of another
     // connection, so this stream must not touch it any more. Guarded by requestLock.
@@ -142,6 +148,9 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
 
     // the counter for inbound HeaderFrames
     private int inboundHeaderFramesCounter;
+
+    // the peer has reset this stream, which this endpoint has pushed, see onPushDeclined(); only used by the read thread
+    private boolean pushDeclined;
 
     public static Http2Stream getStreamFor(final HttpHeader httpHeader) {
         final HttpRequestPacket request;
@@ -357,23 +366,26 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
     }
 
     /**
-     * Closes the stream because of a frame the peer wasn't allowed to send on it.
-     *
-     * @return {@code true} if the stream was open until now, i.e. the peer's error has cost the server a stream it was
-     * serving, see {@link Http2Session#resetLocally}; {@code false} if it had already been closed
+     * Closes the stream because of a frame the peer wasn't allowed to send on it. Nobody is going to get the response,
+     * the same as for a reset.
      */
-    private boolean closeOnPeerError(final IOException cause) {
-        final boolean wasOpen = closeReason == null;
-        close0(null, CloseType.LOCALLY, cause, false);
-        if (wasOpen) {
-            // nobody is going to get the response, the same as for a reset
+    private void closeOnPeerError(final IOException cause) {
+        if (closeReason == null) {
+            // Before the close listeners are notified: they may finish a suspended request right here, and it only stops
+            // counting toward the requests in progress if its stream is known to be cancelled by then, see
+            // Http2Session.finishProcessingIfAbandoned. The request itself is marked once the stream is closed.
+            cancelled = true;
+        }
+        if (close0(null, CloseType.LOCALLY, cause, false)) {
             http2Session.onStreamClosedAbruptly(this);
             markCancelled();
         }
-        return wasOpen;
     }
 
-    void close0(final CompletionHandler<Closeable> completionHandler, final CloseType closeType, final IOException cause,
+    /**
+     * @return <tt>true</tt> if this call has closed the stream, or <tt>false</tt> if it had been closed before
+     */
+    boolean close0(final CompletionHandler<Closeable> completionHandler, final CloseType closeType, final IOException cause,
             final boolean isCloseOutputGracefully) {
 
         if (closeReasonUpdater.compareAndSet(this, null, new CloseReason(closeType, cause))) {
@@ -395,13 +407,17 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
             if (completionHandler != null) {
                 completionHandler.completed(this);
             }
+            return true;
         }
+        return false;
     }
 
     /**
      * Notifies the Http2Stream that it's been closed remotely.
      */
     void closedRemotely() {
+        // before the close listeners are notified, see closeOnPeerError(IOException)
+        cancelled = true;
         // Schedule (add to the stream's input queue) the Termination,
         // which will be invoked once read by the user code.
         // This way we simulate Java Socket behavior
@@ -418,6 +434,14 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
     }
 
     /**
+     * @return the cause the stream has been closed with, or <tt>null</tt> if it's open or the cause is unknown.
+     */
+    IOException getCloseCause() {
+        final CloseReason cr = closeReason;
+        return cr != null ? cr.getCause() : null;
+    }
+
+    /**
      * Notify the Http2Stream that peer sent RST_FRAME.
      */
     void resetRemotely() {
@@ -428,12 +452,10 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
 
     /**
      * Notify the Http2Stream that RST_STREAM has been sent to the peer: the stream is closed for good, the same way as
-     * if the peer had reset it, see {@link #resetRemotely()}. Use {@link Http2Session#resetLocally} to send the frame.
-     *
-     * @return {@code true} if the stream was open until now, {@code false} if it had already been closed
+     * if the peer had reset it, see {@link #resetRemotely()}.
      */
-    boolean resetLocally() {
-        return reset(CloseType.LOCALLY, LOCAL_RESET_TERMINATION);
+    void resetLocally() {
+        reset(CloseType.LOCALLY, LOCAL_RESET_TERMINATION);
     }
 
     /**
@@ -442,11 +464,9 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
      * but whose response is still waiting for flow-control window (see {@link #onProcessingComplete()}), has to be
      * terminated now: the peer is never going to open the window of a reset stream, so the end of the response would
      * never be sent, and the stream would stay registered, taking a slot of the concurrent streams limit for good.
-     *
-     * @return {@code true} if the stream was open until now, {@code false} if it had already been closed
      */
-    private boolean reset(final CloseType closeType, final Termination termination) {
-        final boolean wasOpen = closeReasonUpdater.compareAndSet(this, null, new CloseReason(closeType, null));
+    private void reset(final CloseType closeType, final Termination termination) {
+        closeReasonUpdater.compareAndSet(this, null, new CloseReason(closeType, null));
 
         http2Session.onStreamClosedAbruptly(this);
         onReset();
@@ -456,11 +476,23 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
         inputBuffer.terminate(termination);
         outputSink.terminate(termination);
 
+        // The close listeners are not notified: they call the application (e.g. the CompletionHandler of a suspended response)
+        // while holding the lock of the response, so on this thread, which reads the connection, an application could stall
+        // or even deadlock the connection.
         markCancelled();
-        // E.g. a suspended response has to learn that nobody is waiting for it any more. The listeners, which have been
-        // notified already, have been removed.
-        notifyCloseListeners();
-        return wasOpen;
+    }
+
+    /**
+     * Called when the peer resets this stream, which this endpoint has pushed.
+     *
+     * @return {@code true} the first time only: a further RST_STREAM does not decline the push again.
+     */
+    boolean onPushDeclined() {
+        if (pushDeclined) {
+            return false;
+        }
+        pushDeclined = true;
+        return true;
     }
 
     void onProcessingComplete() {
@@ -476,16 +508,6 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
 //
 //            notifyCloseListeners();
 //        }
-    }
-
-    /**
-     * @return {@code true} once the whole response, including the frame with END_STREAM, has been written to the
-     * connection, or the output has been terminated. A peer resetting a stream after that hasn't interrupted anything.
-     * A response which the handler has completed, but which is still waiting for flow-control window, isn't complete
-     * yet: resetting its stream throws away work the server has done.
-     */
-    boolean isResponseComplete() {
-        return outputSink.isClosed() && outputSink.getUnflushedWritesCount() <= 0;
     }
 
     /**
@@ -524,6 +546,7 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
                 request.getProcessingState().setCancelled(true);
             }
         }
+        http2Session.finishProcessingIfAbandoned(this);
     }
 
     /**
@@ -697,15 +720,18 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
         final Http2Stream.State state = getState();
         if (state == State.HALF_CLOSED_REMOTE || getState() == State.CLOSED) {
 
-            final boolean wasOpen = closeOnPeerError(new IOException("Received DATA frame on " + state + " stream."));
+            // A stream that is still being served (half-closed by the peer) is closed now because of the peer's error;
+            // a stream that was closed already only gets the RST_STREAM in answer.
+            final boolean wasClosed = state == State.CLOSED || closeReason != null;
+            closeOnPeerError(new IOException("Received DATA frame on " + state + " stream."));
             return fin ? new Http2SessionException(ErrorCode.STREAM_CLOSED)
-                    : new Http2StreamException(getId(), ErrorCode.STREAM_CLOSED, "Received DATA frame on " + state + " stream.").setClosedOpenStream(wasOpen);
+                    : new Http2StreamException(getId(), ErrorCode.STREAM_CLOSED, "Received DATA frame on " + state + " stream.").onClosedStream(wasClosed);
         }
 
         if (inboundHeaderFramesCounter != 1) { // we accept data only if we received one HeadersFrame
-            final boolean wasOpen = closeOnPeerError(new IOException("DATA frame came before HEADERS frame."));
+            closeOnPeerError(new IOException("DATA frame came before HEADERS frame."));
 
-            return new Http2StreamException(getId(), ErrorCode.PROTOCOL_ERROR, "DATA frame came before HEADERS frame.").setClosedOpenStream(wasOpen);
+            return new Http2StreamException(getId(), ErrorCode.PROTOCOL_ERROR, "DATA frame came before HEADERS frame.");
         }
 
         return null;
@@ -715,9 +741,9 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
         final Http2Stream.State state = getState();
         if (state == State.HALF_CLOSED_REMOTE || getState() == State.CLOSED) {
 
-            final boolean wasOpen = closeOnPeerError(new IOException("Received HEADER frame on " + state + " stream."));
+            closeOnPeerError(new IOException("Received HEADER frame on " + state + " stream."));
             return fin ? new Http2SessionException(ErrorCode.STREAM_CLOSED)
-                    : new Http2StreamException(getId(), ErrorCode.STREAM_CLOSED, "Received HEADER frame on " + state + " stream.").setClosedOpenStream(wasOpen);
+                    : new Http2StreamException(getId(), ErrorCode.STREAM_CLOSED, "Received HEADER frame on " + state + " stream.");
         }
 
         return null;
