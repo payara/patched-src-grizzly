@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2013, 2017 Oracle and/or its affiliates. All rights reserved.
  * Copyright (c) 2026 Payara Foundation and/or its affiliates.
  *
@@ -28,9 +29,8 @@ import org.glassfish.grizzly.http2.frames.ErrorCode;
 public final class Http2StreamException extends IOException {
     private final int streamId;
     private final ErrorCode errorCode;
-    // the error has made this side close the stream, which was open until then (and the exception is to be answered
-    // with a RST_STREAM nevertheless), see Http2Session.resetLocally
-    private boolean closedOpenStream;
+    // the frame causing the error was sent on a stream that was already closed on this side, see isOnClosedStream()
+    private boolean onClosedStream;
 
     public Http2StreamException(final int streamId, final ErrorCode errorCode) {
         this.streamId = streamId;
@@ -69,12 +69,18 @@ public final class Http2StreamException extends IOException {
         return errorCode;
     }
 
-    boolean isClosedOpenStream() {
-        return closedOpenStream;
+    /**
+     * @return {@code true} if the error is about a frame the peer sent on a stream that was already closed on this side,
+     * e.g. DATA the peer had sent before it learned that the stream was refused or answered. Such a frame costs this
+     * endpoint nothing but the RST_STREAM in answer, so it does not count toward the peer's reset budget, see
+     * {@link Http2Session#onFrameOnClosedStream()}.
+     */
+    boolean isOnClosedStream() {
+        return onClosedStream;
     }
 
-    Http2StreamException setClosedOpenStream(final boolean closedOpenStream) {
-        this.closedOpenStream = closedOpenStream;
+    Http2StreamException onClosedStream(final boolean onClosedStream) {
+        this.onClosedStream = onClosedStream;
         return this;
     }
 

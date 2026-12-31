@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2017 Oracle and/or its affiliates. All rights reserved.
  * Copyright (c) 2026 Payara Foundation and/or its affiliates.
  *
@@ -34,8 +35,11 @@ public class Http2Configuration {
     public static final float DEFAULT_STREAMS_HIGH_WATER_MARK = 0.5f;
     public static final float DEFAULT_STREAMS_CLEAN_PERCENTAGE = 0.5f;
     public static final int DEFAULT_CLEAN_FREQUENCY_CHECK = 50;
-    public static final int DEFAULT_MAX_RESETS_PER_WINDOW = 200;
-    public static final int DEFAULT_RESET_WINDOW_MILLIS = 30000;
+    public static final int DEFAULT_MAX_RESET_BURST = 1000;
+    public static final int DEFAULT_MAX_RESETS_PER_SECOND = 100;
+    public static final int DEFAULT_MAX_CONTROL_FRAME_BURST = 1000;
+    public static final int DEFAULT_MAX_CONTROL_FRAMES_PER_SECOND = 100;
+    public static final int DEFAULT_MAX_CONTINUATION_FRAMES = 64;
 
     private volatile int maxConcurrentStreams;
     private volatile int initialWindowSize;
@@ -44,11 +48,14 @@ public class Http2Configuration {
     private volatile float streamsHighWaterMark;
     private volatile float cleanPercentage;
     private volatile int cleanFrequencyCheck;
+    private volatile int maxResetBurst;
+    private volatile int maxResetsPerSecond;
+    private volatile int maxControlFrameBurst;
+    private volatile int maxControlFramesPerSecond;
+    private volatile int maxContinuationFrames;
     private volatile boolean disableCipherCheck;
     private volatile boolean priorKnowledge;
     private volatile boolean pushEnabled;
-    private volatile int maxResetsPerWindow;
-    private volatile int resetWindowMillis;
     private volatile boolean holdSlotUntilProcessingComplete;
     private final ExecutorService executorService;
     private final ThreadPoolConfig threadPoolConfig;
@@ -70,8 +77,11 @@ public class Http2Configuration {
         streamsHighWaterMark = builder.streamsHighWaterMark;
         cleanPercentage = builder.cleanPercentage;
         cleanFrequencyCheck = builder.cleanFrequencyCheck;
-        maxResetsPerWindow = builder.maxResetsPerWindow;
-        resetWindowMillis = builder.resetWindowMillis;
+        maxResetBurst = builder.maxResetBurst;
+        maxResetsPerSecond = builder.maxResetsPerSecond;
+        maxControlFrameBurst = builder.maxControlFrameBurst;
+        maxControlFramesPerSecond = builder.maxControlFramesPerSecond;
+        maxContinuationFrames = builder.maxContinuationFrames;
         holdSlotUntilProcessingComplete = builder.holdSlotUntilProcessingComplete;
     }
 
@@ -103,8 +113,8 @@ public class Http2Configuration {
      * The limit applies to the requests being processed by the server as well, not just to the streams which are open: a
      * request whose stream the client has reset keeps counting until the server has finished processing it, and a request
      * over the limit waits for another one to finish, see {@link #setHoldSlotUntilProcessingComplete(boolean)}. So the
-     * number of requests a connection has in progress at any moment never exceeds this value, however fast the client
-     * resets streams.
+     * number of requests the handlers of a connection are working on never exceeds this value, however fast the client
+     * resets streams. Work an application does on threads of its own for a suspended request is not covered.
      */
     public void setMaxConcurrentStreams(final int maxConcurrentStreams) {
         this.maxConcurrentStreams = maxConcurrentStreams;
@@ -255,6 +265,129 @@ public class Http2Configuration {
     }
 
     /**
+     * @return how many stream resets a peer may cause on one connection in a burst, before
+     * {@link #getMaxResetsPerSecond()} applies. If not explicitly configured, this returns
+     * {@value #DEFAULT_MAX_RESET_BURST}.
+     * @see #setMaxResetBurst(int)
+     */
+    public int getMaxResetBurst() {
+        return maxResetBurst;
+    }
+
+    /**
+     * Sets how many stream resets a peer may cause on one server connection in a burst. Every {@code RST_STREAM} frame
+     * received from the client counts, except the first one of a stream the server has pushed, which declines the push,
+     * and so does every stream the
+     * server resets because of a stream error in the client's frames. A reset stream frees its slot of
+     * {@link #getMaxConcurrentStreams()} right away. The requests in progress are bounded nevertheless (see
+     * {@link #setHoldSlotUntilProcessingComplete(boolean)}), but not the number of requests a connection may start and
+     * abandon over time; this budget does that. Once the budget is used up,
+     * the server ends the connection with {@code GOAWAY(ENHANCE_YOUR_CALM)}.
+     * <p>
+     * A {@code RST_STREAM} the server sends in answer to a frame on a stream that is closed already, e.g. DATA a client
+     * sent before it learned that the stream was refused, does not count, so a well-behaved client is not disconnected
+     * for it. Such answers come out of a second budget of the same size; past it, such frames are ignored without an
+     * answer, and the connection stays open.
+     * <p>
+     * The budget is a token bucket: it holds up to this many resets and is refilled at
+     * {@link #getMaxResetsPerSecond()}. A value of zero or less disables the limit.
+     * <p>
+     * A connection takes its budget from this configuration when it is created, so a change only applies to connections
+     * created afterwards.
+     */
+    public void setMaxResetBurst(final int maxResetBurst) {
+        this.maxResetBurst = maxResetBurst;
+    }
+
+    /**
+     * @return how many stream resets per second a peer may cause on one connection over time. If not explicitly
+     * configured, this returns {@value #DEFAULT_MAX_RESETS_PER_SECOND}.
+     * @see #setMaxResetBurst(int)
+     */
+    public int getMaxResetsPerSecond() {
+        return maxResetsPerSecond;
+    }
+
+    /**
+     * Sets how many stream resets per second a peer may cause on one server connection over time, see
+     * {@link #setMaxResetBurst(int)}. A value of zero or less means the budget is never refilled: a connection may cause
+     * at most {@link #getMaxResetBurst()} resets in total.
+     */
+    public void setMaxResetsPerSecond(final int maxResetsPerSecond) {
+        this.maxResetsPerSecond = maxResetsPerSecond;
+    }
+
+    /**
+     * @return how many control frames a peer may send on one connection in a burst, before
+     * {@link #getMaxControlFramesPerSecond()} applies. If not explicitly configured, this returns
+     * {@value #DEFAULT_MAX_CONTROL_FRAME_BURST}.
+     * @see #setMaxControlFrameBurst(int)
+     */
+    public int getMaxControlFrameBurst() {
+        return maxControlFrameBurst;
+    }
+
+    /**
+     * Sets how many control frames, that is frames which carry no request or response data but make this endpoint respond
+     * or do work, the peer may send on one connection in a burst: {@code PING} and {@code SETTINGS} frames without the
+     * ACK flag, which this endpoint acknowledges, {@code PRIORITY} frames, {@code DATA}, {@code HEADERS} and
+     * {@code CONTINUATION} frames without any payload that neither end the stream nor the header block, and frames of
+     * unknown types, which this endpoint ignores. Once the budget is used up, the connection is ended with
+     * {@code GOAWAY(ENHANCE_YOUR_CALM)}.
+     * <p>
+     * {@code WINDOW_UPDATE} frames and {@code DATA} frames carrying data are not counted: a regular peer sends them at a
+     * rate that grows with the amount of data transferred, so any fixed budget would end fast, legitimate transfers, and
+     * flow control already bounds the data they let through.
+     * <p>
+     * The budget is a token bucket: it holds up to this many frames and is refilled at
+     * {@link #getMaxControlFramesPerSecond()}. A value of zero or less disables the limit.
+     * <p>
+     * A connection takes its budget from this configuration when it is created, so a change only applies to connections
+     * created afterwards.
+     */
+    public void setMaxControlFrameBurst(final int maxControlFrameBurst) {
+        this.maxControlFrameBurst = maxControlFrameBurst;
+    }
+
+    /**
+     * @return how many control frames per second a peer may send on one connection over time. If not explicitly
+     * configured, this returns {@value #DEFAULT_MAX_CONTROL_FRAMES_PER_SECOND}.
+     * @see #setMaxControlFrameBurst(int)
+     */
+    public int getMaxControlFramesPerSecond() {
+        return maxControlFramesPerSecond;
+    }
+
+    /**
+     * Sets how many control frames per second a peer may send on one connection over time, see
+     * {@link #setMaxControlFrameBurst(int)}. A value of zero or less means the budget is never refilled: a connection
+     * may send at most {@link #getMaxControlFrameBurst()} such frames in total.
+     */
+    public void setMaxControlFramesPerSecond(final int maxControlFramesPerSecond) {
+        this.maxControlFramesPerSecond = maxControlFramesPerSecond;
+    }
+
+    /**
+     * @return the maximum number of {@code CONTINUATION} frames in one header block. If not explicitly configured, this
+     * returns {@value #DEFAULT_MAX_CONTINUATION_FRAMES}.
+     */
+    public int getMaxContinuationFrames() {
+        return maxContinuationFrames;
+    }
+
+    /**
+     * Sets the maximum number of {@code CONTINUATION} frames the peer may send in one header block. The header list size
+     * limits the bytes of a header block; this limits the number of frames it is split into, which small or empty
+     * {@code CONTINUATION} frames do not add to the size. A header block with more frames ends the connection with
+     * {@code GOAWAY(ENHANCE_YOUR_CALM)}. A value of zero or less disables the limit.
+     * <p>
+     * Unlike the reset and control frame budgets, a change applies to open connections as well.
+     */
+    public void setMaxContinuationFrames(final int maxContinuationFrames) {
+        this.maxContinuationFrames = maxContinuationFrames;
+    }
+
+    /**
      * @return the thread pool configuration for servicing HTTP/2 streams, if any.
      */
     public ThreadPoolConfig getThreadPoolConfig() {
@@ -266,52 +399,6 @@ public class Http2Configuration {
      */
     public ExecutorService getExecutorService() {
         return executorService;
-    }
-
-    /**
-     * @return the number of stream resets a connection may cause per {@link #getResetWindowMillis() window}. Negative
-     * value means "unlimited". The default is {@link #DEFAULT_MAX_RESETS_PER_WINDOW}.
-     *
-     * @see #setMaxResetsPerWindow(int)
-     */
-    public int getMaxResetsPerWindow() {
-        return maxResetsPerWindow;
-    }
-
-    /**
-     * Sets the number of stream resets a connection may cause per {@link #getResetWindowMillis() window}. When a
-     * connection exceeds it, the server sends a GOAWAY frame with the {@code ENHANCE_YOUR_CALM} error code and closes the
-     * connection, and drops its requests which haven't been passed to the handler yet. A reset counts if the peer resets
-     * a stream it has opened before the whole response to it has been sent (a response waiting for flow-control window
-     * hasn't been), if the server resets a stream, which is still open, because of a protocol error of the peer, and if
-     * the server refuses a stream for exceeding {@code SETTINGS_MAX_CONCURRENT_STREAMS}. The peer declining a pushed
-     * stream doesn't count. Nor does a RST_STREAM the server sends in answer to a frame for a stream which is already
-     * closed: these come out of a budget of their own, of the same size, past which such frames are ignored without an
-     * answer, and the connection stays up. Together with the bound on the requests in progress (see
-     * {@link #setHoldSlotUntilProcessingComplete(boolean)}), this protects against the HTTP/2 Rapid Reset attack
-     * (CVE-2023-44487) and its variants. Negative value means "unlimited", which switches the check off.
-     */
-    public void setMaxResetsPerWindow(final int maxResetsPerWindow) {
-        this.maxResetsPerWindow = maxResetsPerWindow;
-    }
-
-    /**
-     * @return the length of the window, in milliseconds, {@link #getMaxResetsPerWindow()} is counted over. The default is
-     * {@link #DEFAULT_RESET_WINDOW_MILLIS}.
-     *
-     * @see #setResetWindowMillis(int)
-     */
-    public int getResetWindowMillis() {
-        return resetWindowMillis;
-    }
-
-    /**
-     * Sets the length of the window, in milliseconds, {@link #getMaxResetsPerWindow()} is counted over. A connection may
-     * cause that many resets at once, after which it is allowed {@code maxResetsPerWindow / resetWindowMillis} more per
-     * millisecond. A value which is not positive switches the check off.
-     */
-    public void setResetWindowMillis(final int resetWindowMillis) {
-        this.resetWindowMillis = resetWindowMillis;
     }
 
     /**
@@ -334,8 +421,9 @@ public class Http2Configuration {
      * <p>
      * This is the fix for the HTTP/2 Rapid Reset attack (CVE-2023-44487): a client which opens streams and resets them
      * right away would otherwise keep the number of open streams low, while making the server process an unlimited
-     * number of requests. A request, which is suspended and has no timeout, counts for as long as it is suspended, or
-     * until its stream is reset, which cancels it.
+     * number of requests. A suspended request counts for as long as it is suspended, or until its stream is reset, but in
+     * any case until the handler's {@code service()} method has returned. Work the application goes on doing on threads of
+     * its own for a suspended request, whose stream has been reset, is not counted.
      * <p>
      * Only switch it off if the number of requests in progress is bounded some other way. The default is {@code true}.
      */
@@ -357,8 +445,11 @@ public class Http2Configuration {
         private float streamsHighWaterMark = DEFAULT_STREAMS_HIGH_WATER_MARK;
         private float cleanPercentage = DEFAULT_STREAMS_CLEAN_PERCENTAGE;
         private int cleanFrequencyCheck = DEFAULT_CLEAN_FREQUENCY_CHECK;
-        private int maxResetsPerWindow = DEFAULT_MAX_RESETS_PER_WINDOW;
-        private int resetWindowMillis = DEFAULT_RESET_WINDOW_MILLIS;
+        private int maxResetBurst = DEFAULT_MAX_RESET_BURST;
+        private int maxResetsPerSecond = DEFAULT_MAX_RESETS_PER_SECOND;
+        private int maxControlFrameBurst = DEFAULT_MAX_CONTROL_FRAME_BURST;
+        private int maxControlFramesPerSecond = DEFAULT_MAX_CONTROL_FRAMES_PER_SECOND;
+        private int maxContinuationFrames = DEFAULT_MAX_CONTINUATION_FRAMES;
         private boolean holdSlotUntilProcessingComplete = true;
         private ThreadPoolConfig threadPoolConfig;
         private ExecutorService executorService;
@@ -466,18 +557,42 @@ public class Http2Configuration {
         }
 
         /**
-         * @see #setMaxResetsPerWindow(int)
+         * @see #setMaxResetBurst(int)
          */
-        public Http2ConfigurationBuilder maxResetsPerWindow(final int val) {
-            maxResetsPerWindow = val;
+        public Http2ConfigurationBuilder maxResetBurst(final int val) {
+            maxResetBurst = val;
             return this;
         }
 
         /**
-         * @see #setResetWindowMillis(int)
+         * @see #setMaxResetsPerSecond(int)
          */
-        public Http2ConfigurationBuilder resetWindowMillis(final int val) {
-            resetWindowMillis = val;
+        public Http2ConfigurationBuilder maxResetsPerSecond(final int val) {
+            maxResetsPerSecond = val;
+            return this;
+        }
+
+        /**
+         * @see #setMaxControlFrameBurst(int)
+         */
+        public Http2ConfigurationBuilder maxControlFrameBurst(final int val) {
+            maxControlFrameBurst = val;
+            return this;
+        }
+
+        /**
+         * @see #setMaxControlFramesPerSecond(int)
+         */
+        public Http2ConfigurationBuilder maxControlFramesPerSecond(final int val) {
+            maxControlFramesPerSecond = val;
+            return this;
+        }
+
+        /**
+         * @see #setMaxContinuationFrames(int)
+         */
+        public Http2ConfigurationBuilder maxContinuationFrames(final int val) {
+            maxContinuationFrames = val;
             return this;
         }
 
